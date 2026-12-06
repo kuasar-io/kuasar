@@ -159,6 +159,7 @@ pub struct SandboxHandler<T> {
     pub id: String,
     pub data: Arc<Mutex<SandboxData<T>>>,
     pub sandbox_v2_cli: v2::controller_client::ControllerClient<Channel>,
+    pub tasks_lock: Arc<Mutex<()>>,
 }
 
 impl<T> SandboxHandler<T>
@@ -166,6 +167,7 @@ where
     T: ContainerIoTransport,
 {
     pub async fn prepare_container(&self, shim_io: &T, req: &CreateTaskRequest) -> TtrpcResult<()> {
+        let _tasks_guard = self.tasks_lock.lock().await;
         let id = req.id.to_string();
         let spec = read_spec::<JsonSpec>(&req.bundle).await?;
 
@@ -184,9 +186,9 @@ where
             task_id: req.id.clone(),
             spec: Some(spec),
             rootfs,
-            stdin: req.stdin.clone(),
-            stdout: req.stdout.clone(),
-            stderr: req.stderr.clone(),
+            stdin: shim_io.container_in(),
+            stdout: shim_io.container_out(),
+            stderr: shim_io.container_err(),
             processes: vec![],
         };
         tasks.tasks.push(task_resource);
@@ -200,6 +202,7 @@ where
     }
 
     pub async fn prepare_exec(&self, shim_io: &T, req: &ExecProcessRequest) -> TtrpcResult<()> {
+        let _tasks_guard = self.tasks_lock.lock().await;
         let id = req.id.to_string();
         let exec_id = req.exec_id.to_string();
 
@@ -232,6 +235,7 @@ where
     }
 
     pub async fn purge(&self, container_id: &str, exec_id: &str) -> TtrpcResult<()> {
+        let _tasks_guard = self.tasks_lock.lock().await;
         let mut task_resources = self.get_tasks_extension().await?;
         task_resources.tasks.retain_mut(|t| {
             if t.task_id == container_id {
@@ -553,10 +557,11 @@ impl<T> SandboxHandler<T> {
         let req = v2::ControllerUpdateRequest {
             sandbox_id: sandbox.sandbox_id.clone(),
             sandboxer: sandbox.sandboxer.clone(),
-            sandbox: Some(sandbox),
+            sandbox: Some(sandbox.clone()),
             fields: vec!["extensions.tasks".to_string()],
         };
         self.update(req).await?;
+        self.data.lock().await.sandbox = sandbox;
         Ok(())
     }
 

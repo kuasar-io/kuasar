@@ -14,13 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use containerd_shim_kuasar_v2::{io::VSockTransport, service::Service};
+use containerd_shim_kuasar_v2::{bootstrap, io::VSockTransport, service::Service};
 
-#[tokio::main]
-async fn main() {
-    containerd_shim::asynchronous::run::<Service<VSockTransport>>(
-        "io.containerd.kuasar.vmm.v2",
-        None,
-    )
-    .await;
+fn main() {
+    bootstrap::run::<Service<VSockTransport>>("io.containerd.kuasar.vmm.v2");
 }

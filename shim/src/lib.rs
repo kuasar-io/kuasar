@@ -11,6 +11,7 @@
    limitations under the License.
 */
 
+pub mod bootstrap;
 mod client;
 mod data;
 pub mod io;

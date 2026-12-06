@@ -233,6 +233,7 @@ where
         ctx: &TtrpcContext,
         req: CreateTaskRequest,
     ) -> TtrpcResult<CreateTaskResponse> {
+        self.ensure_task_client().await?;
         // create task shim io
         let task_addr = self.task.task_addr.read().await.clone();
         let shim_io = T::new(
@@ -288,6 +289,7 @@ where
             }
         }
 
+        drop(sandbox_guard);
         // Remove container.
         let _resp_v2 = self.sandbox.purge(&req.id, &req.exec_id).await?;
         Ok(res)
@@ -371,6 +373,10 @@ where
     }
 
     async fn shutdown(&self, ctx: &TtrpcContext, req: ShutdownRequest) -> TtrpcResult<Empty> {
-        self.task.shutdown(ctx, req).await
+        let res = self.task.shutdown(ctx, req).await?;
+        if self.external_sandbox && self.sandbox.data.lock().await.containers.is_empty() {
+            self.exit.signal();
+        }
+        Ok(res)
     }
 }

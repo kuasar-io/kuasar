@@ -247,15 +247,15 @@ impl ContainerIoTransport for VSockTransport {
         let mut std_o = None;
         let mut std_e = None;
 
-        if !in_pipe.is_empty() {
+        if !in_pipe.is_empty() && !in_pipe.starts_with("ttrpc+") {
             std_i = Some(VsockIO::new(sock_path, Self::find_available_port().await?));
         }
 
-        if !out_pipe.is_empty() {
+        if !out_pipe.is_empty() && !out_pipe.starts_with("ttrpc+") {
             std_o = Some(VsockIO::new(sock_path, Self::find_available_port().await?));
         }
 
-        if !err_pipe.is_empty() && !terminal {
+        if !err_pipe.is_empty() && !terminal && !err_pipe.starts_with("ttrpc+") {
             std_e = Some(VsockIO::new(sock_path, Self::find_available_port().await?));
         }
 
@@ -293,7 +293,7 @@ impl ContainerIoTransport for VSockTransport {
                 .write(true)
                 .open(self.containerd_pipe.stdout.as_str())
                 .await
-                .map_err(io_error!(e, "open stdout for read"))?;
+                .map_err(io_error!(e, "open stdout {}", self.containerd_pipe.stdout))?;
             // open a read to make sure even if the read end of containerd shutdown,
             // copy still continue until the restart of containerd succeed
             let c_stdout_r = OpenOptions::new()
@@ -334,14 +334,23 @@ impl ContainerIoTransport for VSockTransport {
     }
 
     fn container_in(&self) -> String {
+        if self.containerd_pipe.stdin.starts_with("ttrpc+") {
+            return self.containerd_pipe.stdin.clone();
+        }
         self.stdin.clone().unwrap_or_default().convert_to_string()
     }
 
     fn container_out(&self) -> String {
+        if self.containerd_pipe.stdout.starts_with("ttrpc+") {
+            return self.containerd_pipe.stdout.clone();
+        }
         self.stdout.clone().unwrap_or_default().convert_to_string()
     }
 
     fn container_err(&self) -> String {
+        if !self.containerd_pipe.terminal && self.containerd_pipe.stderr.starts_with("ttrpc+") {
+            return self.containerd_pipe.stderr.clone();
+        }
         self.stderr.clone().unwrap_or_default().convert_to_string()
     }
 
@@ -381,10 +390,10 @@ impl VSockTransport {
     }
     pub async fn remove_port(io: VSockTransport) {
         let mut port_map = PORTMAP.lock().await;
-        let _ = [io.stdin, io.stdout, io.stderr]
+        [io.stdin, io.stdout, io.stderr]
             .into_iter()
             .flatten()
-            .map(|vsock_io| {
+            .for_each(|vsock_io| {
                 if !port_map.remove(&vsock_io.port) {
                     warn!(
                         "something wrong! could not found port({}) in port map",
@@ -413,4 +422,53 @@ where
             f();
         };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streaming_io_is_forwarded_without_fifo_copying() {
+        let addr = "ttrpc+hvsock:///test/task.vsock:1024";
+        let stdin = format!("{}?streaming_id=test-stdin", addr);
+        let stdout = format!("{}?streaming_id=test-stdout", addr);
+        let stderr = format!("{}?streaming_id=test-stderr", addr);
+        let io = VSockTransport::new(
+            addr.trim_start_matches("ttrpc+").to_string(),
+            stdin.clone(),
+            stdout.clone(),
+            stderr.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(io.container_in(), stdin);
+        assert_eq!(io.container_out(), stdout);
+        assert_eq!(io.container_err(), stderr);
+        io.copy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fifo_io_allocates_and_releases_guest_ports() {
+        let io = VSockTransport::new(
+            "hvsock:///test/task.vsock:1024".to_string(),
+            "/test/stdin".to_string(),
+            "/test/stdout".to_string(),
+            "/test/stderr".to_string(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(io.container_in().starts_with("hvsock:///test/task.vsock:"));
+        assert!(io.container_out().starts_with("hvsock:///test/task.vsock:"));
+        assert!(io.container_err().is_empty());
+        let ports = [
+            io.stdin.as_ref().unwrap().port,
+            io.stdout.as_ref().unwrap().port,
+        ];
+        VSockTransport::cleanup_connection(io).await;
+        let port_map = PORTMAP.lock().await;
+        assert!(ports.iter().all(|port| !port_map.contains(port)));
+    }
 }
