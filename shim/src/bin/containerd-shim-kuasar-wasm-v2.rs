@@ -14,13 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use containerd_shim_kuasar_v2::{io::UdsTransport, service::Service};
+use containerd_shim_kuasar_v2::{bootstrap, io::UdsTransport, service::Service};
 
-#[tokio::main]
-async fn main() {
-    containerd_shim::asynchronous::run::<Service<UdsTransport>>(
-        "io.containerd.kuasar.wasm.v2",
-        None,
-    )
-    .await;
+fn main() {
+    bootstrap::run::<Service<UdsTransport>>("io.containerd.kuasar.wasm.v2");
 }
