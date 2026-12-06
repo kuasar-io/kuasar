@@ -272,7 +272,10 @@ impl<T: ContainerIoTransport> KuasarServer<T> {
             ),
         }
         if let Err(e) = self.sandbox.purge(task_id, "").await {
-            warn!("failed to purge resources of orphaned task {}: {}", task_id, e);
+            warn!(
+                "failed to purge resources of orphaned task {}: {}",
+                task_id, e
+            );
         }
     }
 }
@@ -281,7 +284,19 @@ impl<T: ContainerIoTransport> KuasarServer<T> {
 mod tests {
     use super::*;
     use crate::{data::ContainerData, io::UdsTransport};
-    use containerd_shim::{api::ShutdownRequest, Task};
+    use containerd_shim::{
+        api::{CreateTaskRequest, ShutdownRequest},
+        Task,
+    };
+
+    fn ctx() -> TtrpcContext {
+        TtrpcContext {
+            fd: 0,
+            mh: Default::default(),
+            metadata: Default::default(),
+            timeout_nano: 0,
+        }
+    }
 
     fn server() -> KuasarServer<UdsTransport> {
         KuasarServer {
@@ -354,5 +369,37 @@ mod tests {
                     .is_ok();
             assert_eq!(exited, should_exit);
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_in_flight_create_and_rejects_later_creates() {
+        let server = server();
+        // Simulate a Create that is in flight but has not yet recorded its container.
+        let in_flight_create = server.lifecycle.read().await;
+        let shutdown = tokio::spawn({
+            let server = server.clone();
+            async move { Task::shutdown(&server, &ctx(), ShutdownRequest::default()).await }
+        });
+        let exited_early =
+            tokio::time::timeout(std::time::Duration::from_millis(20), server.exit.wait())
+                .await
+                .is_ok();
+        assert!(
+            !exited_early,
+            "shutdown must not exit while a create is in flight"
+        );
+
+        drop(in_flight_create);
+        shutdown.await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), server.exit.wait())
+            .await
+            .expect("shutdown should exit once no create is in flight");
+
+        let req = CreateTaskRequest {
+            id: "late".to_string(),
+            ..Default::default()
+        };
+        assert!(Task::create(&server, &ctx(), req).await.is_err());
+        assert!(server.sandbox.data.lock().await.containers.is_empty());
     }
 }
