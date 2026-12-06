@@ -24,6 +24,7 @@ use containerd_shim::{
     protos::{shim_async::TaskClient, ttrpc::context::with_timeout},
     DeleteResponse, Task, TtrpcContext, TtrpcResult,
 };
+use log::warn;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{io::ContainerIoTransport, service::KuasarServer};
@@ -233,6 +234,12 @@ where
         ctx: &TtrpcContext,
         req: CreateTaskRequest,
     ) -> TtrpcResult<CreateTaskResponse> {
+        // Hold the lifecycle lock for the whole Create so a concurrent Shutdown
+        // cannot observe an empty container list and exit underneath us.
+        let lifecycle = self.lifecycle.read().await;
+        if *lifecycle {
+            return Err(other!("shim is shutting down, refusing to create task {}", req.id).into());
+        }
         self.ensure_task_client().await?;
         // create task shim io
         let task_addr = self.task.task_addr.read().await.clone();
@@ -254,8 +261,25 @@ where
         req_new.stdout = shim_io.container_out();
         req_new.stderr = shim_io.container_err();
 
-        let res = self.task.create(ctx, req_new).await?;
-        // Copy io after init process cloned lastly.
+        let res = match self.task.create(ctx, req_new).await {
+            Ok(res) => res,
+            Err(e) => {
+                // The guest never created the task, so Task.Delete would get
+                // NotFound and could not clear what prepare_container added.
+                // Roll it back here instead.
+                T::cleanup_connection(shim_io).await;
+                if let Err(purge_err) = self.sandbox.purge(&req.id, "").await {
+                    warn!(
+                        "failed to roll back resources of task {} after create failure: {}",
+                        req.id, purge_err
+                    );
+                }
+                return Err(e);
+            }
+        };
+        drop(lifecycle);
+        // Copy io after init process cloned lastly. The task now exists in the
+        // guest, so a failure here is left for Task.Delete to clean up.
         shim_io.copy().await?;
         Ok(res)
     }
@@ -374,8 +398,12 @@ where
 
     async fn shutdown(&self, ctx: &TtrpcContext, req: ShutdownRequest) -> TtrpcResult<Empty> {
         let res = self.task.shutdown(ctx, req).await?;
-        if self.external_sandbox && self.sandbox.data.lock().await.containers.is_empty() {
-            self.exit.signal();
+        if self.external_sandbox {
+            let mut shutting_down = self.lifecycle.write().await;
+            if self.sandbox.data.lock().await.containers.is_empty() {
+                *shutting_down = true;
+                self.exit.signal();
+            }
         }
         Ok(res)
     }

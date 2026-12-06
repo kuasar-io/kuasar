@@ -23,6 +23,7 @@ use containerd_sandbox::{
     spec::{get_sandbox_id, JsonSpec},
 };
 use containerd_shim::{
+    api::{DeleteRequest, KillRequest, WaitRequest},
     error::Result,
     protos::{
         protobuf::MessageField,
@@ -30,6 +31,7 @@ use containerd_shim::{
             sandbox::{ShutdownSandboxRequest, StopSandboxRequest},
             sandbox_ttrpc::Sandbox,
         },
+        ttrpc::context::with_timeout,
     },
     publisher::RemotePublisher,
     spawn,
@@ -48,7 +50,11 @@ use crate::{
     data::SandboxData, io::ContainerIoTransport, sandbox::SandboxHandler, task::TaskHandler,
 };
 
+const SIGKILL: u32 = 9;
+const ORPHAN_CLEANUP_TIMEOUT_NANOS: i64 = 10_000_000_000;
+
 pub struct Service<T> {
+    id: String,
     kuasar_server: Box<KuasarServer<T>>,
 }
 
@@ -69,6 +75,7 @@ where
         let mut server = KuasarServer::new(sandbox_id.as_deref().unwrap_or(id), exit).await;
         server.external_sandbox = sandbox_id.is_some();
         Self {
+            id: id.to_string(),
             kuasar_server: Box::new(server),
         }
     }
@@ -82,6 +89,9 @@ where
 
     async fn delete_shim(&mut self) -> Result<DeleteResponse> {
         if self.kuasar_server.external_sandbox {
+            // The sandbox outlives this task shim, so leave it running but make
+            // sure the guest task and its controller resources do not leak.
+            self.kuasar_server.cleanup_orphaned_task(&self.id).await;
             return Ok(DeleteResponse {
                 exit_status: 137,
                 exited_at: MessageField::from(Some(SystemTime::now().into())),
@@ -152,6 +162,11 @@ pub struct KuasarServer<T> {
     pub task: TaskHandler,
     pub exit: Arc<ExitSignal>,
     pub external_sandbox: bool,
+    /// Guards the shim's task lifecycle: Task.Create holds it for reading while
+    /// it is in flight, and Shutdown takes it for writing so the "no containers
+    /// left" check and the exit decision cannot interleave with a Create. The
+    /// value records that the shim has decided to exit.
+    pub lifecycle: Arc<RwLock<bool>>,
 }
 
 impl<T: ContainerIoTransport> KuasarServer<T> {
@@ -182,6 +197,7 @@ impl<T: ContainerIoTransport> KuasarServer<T> {
             },
             exit,
             external_sandbox: false,
+            lifecycle: Arc::new(RwLock::new(false)),
         }
     }
 
@@ -215,6 +231,50 @@ impl<T: ContainerIoTransport> KuasarServer<T> {
             .into_inner();
         self.init_task_client(&status.address).await
     }
+
+    /// Best-effort cleanup of a single task whose shim died while the external
+    /// sandbox keeps running: kill and delete it in the guest, then drop its
+    /// resources from the sandbox controller.
+    pub async fn cleanup_orphaned_task(&self, task_id: &str) {
+        match self.ensure_task_client().await {
+            Ok(()) => {
+                let task_cli = self.task.task_cli.lock().await.clone();
+                if let Some(task_cli) = task_cli {
+                    let ctx = || with_timeout(ORPHAN_CLEANUP_TIMEOUT_NANOS);
+                    let kill = KillRequest {
+                        id: task_id.to_string(),
+                        signal: SIGKILL,
+                        all: true,
+                        ..Default::default()
+                    };
+                    if let Err(e) = task_cli.kill(ctx(), &kill).await {
+                        warn!("failed to kill orphaned task {}: {}", task_id, e);
+                    }
+                    let wait = WaitRequest {
+                        id: task_id.to_string(),
+                        ..Default::default()
+                    };
+                    if let Err(e) = task_cli.wait(ctx(), &wait).await {
+                        warn!("failed to wait for orphaned task {}: {}", task_id, e);
+                    }
+                    let delete = DeleteRequest {
+                        id: task_id.to_string(),
+                        ..Default::default()
+                    };
+                    if let Err(e) = task_cli.delete(ctx(), &delete).await {
+                        warn!("failed to delete orphaned task {}: {}", task_id, e);
+                    }
+                }
+            }
+            Err(e) => warn!(
+                "failed to connect to task server to clean up {}: {}",
+                task_id, e
+            ),
+        }
+        if let Err(e) = self.sandbox.purge(task_id, "").await {
+            warn!("failed to purge resources of orphaned task {}: {}", task_id, e);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +299,7 @@ mod tests {
             },
             exit: Arc::new(ExitSignal::default()),
             external_sandbox: true,
+            lifecycle: Arc::new(RwLock::new(false)),
         }
     }
 
